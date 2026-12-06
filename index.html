@@ -424,6 +424,19 @@ h2{
 }
 .zoom-link{color:var(--accent);font-weight:700;font-size:12px;text-decoration:none;white-space:nowrap}
 .zoom-link:hover{text-decoration:underline;text-underline-offset:3px}
+/* Залік (school_test) — новий формат */
+.lesson.is-test{
+  background:var(--amber-soft);border-radius:9px;
+  box-shadow:inset 3px 0 0 var(--amber);
+  padding-left:11px;padding-right:11px;margin:5px 0;
+}
+.lesson.is-test .lesson-name{color:var(--amber)}
+.test-tag{
+  display:inline-block;margin-left:8px;padding:2px 7px;border-radius:6px;
+  background:var(--amber);color:var(--accent-on);
+  font-family:var(--font-ui);font-size:9.5px;font-weight:800;
+  letter-spacing:.08em;text-transform:uppercase;vertical-align:middle;
+}
 .btn-icon{
   background:transparent;border:1px solid var(--line);border-radius:7px;
   padding:4px 7px;font-size:11px;color:var(--muted);transition:color .15s,border-color .15s,background .15s;
@@ -450,6 +463,22 @@ h2{
 .error .retry{
   margin-left:10px;text-decoration:underline;text-underline-offset:3px;
   background:none;border:0;color:inherit;font-weight:750;padding:0;font-size:inherit;
+}
+.error-text{margin-bottom:8px}
+.error-actions{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.error-actions .retry{margin-left:0}
+.error .retry-ghost{opacity:.8}
+.manual-box{margin-top:12px;display:flex;flex-direction:column;gap:8px}
+.manual-box textarea{
+  width:100%;box-sizing:border-box;resize:vertical;min-height:110px;
+  padding:10px 12px;border:1px solid var(--err-line);border-radius:10px;
+  background:var(--surface);color:var(--text);
+  font-family:var(--font-mono);font-size:11.5px;line-height:1.5;
+}
+.manual-box textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
+.manual-box .retry{
+  align-self:flex-start;padding:7px 14px;border:1px solid var(--err);border-radius:9px;
+  text-decoration:none;background:var(--err);color:var(--surface);font-weight:700;
 }
 .footer{
   justify-content:space-between;flex-wrap:wrap;gap:8px;
@@ -675,6 +704,7 @@ h2{
       <span>Оновити</span>
     </button>
     <button class="btn" id="themeBtn" type="button">Темна тема</button>
+    <button class="btn" id="copyWeekBtn" type="button">Копіювати тиждень</button>
     <button class="btn btn-primary" id="pngBtn" type="button">Завантажити PNG</button>
   </nav>
 
@@ -769,6 +799,7 @@ const state = {
   searchLoaded: false,
   query: '',
   lastUpdated: null,
+  lastSource: '',
   requestId: 0,
   loading: false,
 };
@@ -900,10 +931,12 @@ function normalize(raw) {
         : tr)
     : (pair >= 1 && pair <= 8 ? TIMES[pair - 1] : 'Час не вказано');
 
+  const kind = val(raw, ['type', 'lessonType', 'kind', 'activityType', 'format']);
   const type = val(raw, ['typeLabel', 'type', 'lessonType', 'kind', 'activityType', 'format']);
   const room = val(raw, ['room', 'classroom', 'audience', 'cabinet', 'location', 'place']);
   const teacher = val(raw, ['teacherDisplay', 'teacher', 'teacherName', 'lecturer', 'instructor']);
   const onlineLink = val(raw, ['onlineLink', 'zoom', 'link', 'url']) || '';
+  const onlinePlatform = val(raw, ['onlinePlatform', 'platform']) || '';
 
   date = new Date(date.getFullYear(), date.getMonth(), date.getDate());
 
@@ -914,10 +947,30 @@ function normalize(raw) {
     time,
     pair: pair || 99,
     type: typeof type === 'string' ? type : '',
+    kind: typeof kind === 'string' ? kind.trim().toLowerCase() : '',
     room: typeof room === 'string' ? room : '',
     teacher: typeof teacher === 'string' ? teacher : '',
+    platform: typeof onlinePlatform === 'string' ? onlinePlatform.trim().toLowerCase() : '',
     zoomLink: typeof onlineLink === 'string' ? onlineLink.trim() : '',
   };
+}
+
+/* Типи занять: school — у школі, school_test — залік, zoom — онлайн */
+const TYPE_LABELS = { school: 'Школа', school_test: 'Залік', zoom: 'Zoom' };
+
+function isTest(l) {
+  return l.kind === 'school_test' || /залік/i.test(l.type || '');
+}
+
+function typeText(l) {
+  if (TYPE_LABELS[l.kind]) return TYPE_LABELS[l.kind];
+  if (l.kind === 'online' || l.platform === 'zoom') return 'Zoom';
+  return l.type || '';
+}
+
+function placeText(l) {
+  if (l.kind === 'zoom' || l.kind === 'online' || l.platform === 'zoom') return 'Zoom';
+  return l.room || '';
 }
 
 function unique(list) {
@@ -926,18 +979,143 @@ function unique(list) {
   return [...m.values()].sort((a, b) => a.date - b.date || a.pair - b.pair || a.time.localeCompare(b.time, 'uk'));
 }
 
-/* ============================== Мережа (завжди свіжі дані) ============================== */
+/* ============================== Джерела даних ============================== */
 
-async function fetchRange(from, to) {
-  const url = `${API}?from=${key(from)}&to=${key(to)}`;
-  const res = await fetch(url, {
-    headers: { Accept: 'application/json' },
+/*
+  Порядок: свіжий API → GitHub CDN → GitHub raw → текстовий проксі.
+  Кожне джерело має таймаут; при помилці береться наступне.
+*/
+const GH = { owner: 'cursednul', repo: 'rozklad017EU', branch: 'main' };
+const SOURCE_TIMEOUT = 8000;
+const CACHE_KEY = 'rozklad-cache-v1';
+const CACHE_FRESH_MS = 10 * 60 * 1000;
+
+const SOURCES = [
+  {
+    id: 'api',
+    label: 'сервер',
+    url: (f, t) => `${API}?from=${key(f)}&to=${key(t)}`,
+  },
+  {
+    id: 'cdn',
+    label: 'GitHub CDN',
+    full: true,
+    url: () => `https://cdn.jsdelivr.net/gh/${GH.owner}/${GH.repo}@${GH.branch}/schedule.json`,
+  },
+  {
+    id: 'raw',
+    label: 'GitHub',
+    full: true,
+    url: () => `https://raw.githubusercontent.com/${GH.owner}/${GH.repo}/${GH.branch}/schedule.json?t=${Date.now()}`,
+  },
+  {
+    id: 'proxy',
+    label: 'проксі',
+    url: (f, t) => `https://r.jina.ai/${API}?from=${key(f)}&to=${key(t)}`,
+  },
+];
+
+function abortSignal(ms) {
+  const c = new AbortController();
+  setTimeout(() => c.abort(), ms);
+  return c.signal;
+}
+
+/* Принимает и чистый JSON, и JSON внутри markdown-обёртки прокси */
+function parseAny(text) {
+  const s = String(text || '').trim();
+  const start = Math.min(...[s.indexOf('{'), s.indexOf('[')].filter((i) => i >= 0));
+  if (!Number.isFinite(start)) throw new Error('відповідь не схожа на JSON');
+  const end = Math.max(s.lastIndexOf('}'), s.lastIndexOf(']'));
+  return JSON.parse(s.slice(start, end + 1));
+}
+
+function rawDate(l) {
+  return String(val(l, ['date', 'lessonDate', 'studyDate', 'startDate', 'datetime', 'dateTime']) ?? '').slice(0, 10);
+}
+
+async function fetchSource(src, from, to) {
+  const res = await fetch(src.url(from, to), {
+    headers: { Accept: 'application/json, text/plain, */*' },
     cache: 'no-store',
     credentials: 'omit',
+    signal: abortSignal(SOURCE_TIMEOUT),
   });
-  if (!res.ok) throw new Error(`Сервер повернув помилку ${res.status}.`);
-  const data = await res.json();
-  return unique(extract(data).map(normalize).filter(Boolean));
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  if (!text.trim()) throw new Error('порожня відповідь');
+  const raw = extract(parseAny(text)).filter((l) => l && typeof l === 'object');
+
+  const a = key(from);
+  const b = key(to);
+  const list = src.full
+    ? raw.filter((l) => {
+        const d = rawDate(l);
+        return d && d >= a && d <= b;
+      })
+    : raw;
+
+  return { list, source: src.label };
+}
+
+/* --------------------------- Локальний кеш --------------------------- */
+
+function readCache() {
+  try {
+    return JSON.parse(localStorage.getItem(CACHE_KEY)) || { weeks: {} };
+  } catch {
+    return { weeks: {} };
+  }
+}
+
+function writeCache(store) {
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify(store));
+  } catch {}
+}
+
+function cacheSaveWeek(start, rawList, source) {
+  const store = readCache();
+  store.weeks = store.weeks || {};
+  store.weeks[key(start)] = { savedAt: Date.now(), source, lessons: rawList };
+
+  const cutoff = Date.now() - 60 * 24 * 3600 * 1000;
+  for (const [k, v] of Object.entries(store.weeks)) {
+    if (!v || !v.savedAt || v.savedAt < cutoff) delete store.weeks[k];
+  }
+  writeCache(store);
+}
+
+function cacheReadWeek(start) {
+  const rec = readCache().weeks?.[key(start)];
+  if (!rec || !Array.isArray(rec.lessons)) return null;
+  const list = unique(rec.lessons.map(normalize).filter(Boolean));
+  if (!list.length) return null;
+  return { list, savedAt: new Date(rec.savedAt), source: rec.source || 'кеш' };
+}
+
+/* Ручной ввод: вставляют JSON (API или {"lessons": [...]}) */
+function parseManual(text) {
+  const raw = extract(parseAny(text)).filter((l) => l && typeof l === 'object');
+  const list = unique(raw.map(normalize).filter(Boolean));
+  if (!list.length) throw new Error('у вставлених даних не знайдено жодної пари');
+  return { raw, list };
+}
+
+/* ------------------------------ Загрузка ------------------------------ */
+
+async function fetchRange(from, to) {
+  const problems = [];
+  for (const src of SOURCES) {
+    try {
+      const { list, source } = await fetchSource(src, from, to);
+      return { list: unique(list.map(normalize).filter(Boolean)), raw: list, source };
+    } catch (err) {
+      const msg = err?.name === 'AbortError' ? 'таймаут' : err.message;
+      problems.push(`${src.label}: ${msg}`);
+    }
+  }
+  throw new Error(problems.join('; '));
 }
 
 /* ============================== UI-хелпери ============================== */
@@ -953,14 +1131,65 @@ function status(text, mode = 'ok') {
 
 function setUpdated() {
   if (!state.lastUpdated) return;
-  $('updatedAt').textContent = 'Оновлено ' + state.lastUpdated.toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const t = state.lastUpdated.toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  $('updatedAt').textContent = `Оновлено ${t}${state.lastSource ? ' · ' + state.lastSource : ''}`;
+}
+
+function applyWeek(list, { source = '' } = {}) {
+  const start = state.weekStart;
+  const end = addDays(start, 6);
+  state.lessons = unique([
+    ...state.lessons.filter((l) => l.date < start || l.date > end),
+    ...list,
+  ]);
+  state.lastUpdated = new Date();
+  state.lastSource = source;
+  setTodayChrome();
+  renderWeek();
+  updateLiveTimer();
+  setUpdated();
 }
 
 function showError(message) {
   const box = $('errorBox');
-  box.innerHTML = `${esc(message)} <button class="retry" type="button" id="retryBtn">Спробувати ще</button>`;
+  box.innerHTML = `
+    <div class="error-text">${esc(message)}</div>
+    <div class="error-actions">
+      <button class="retry" type="button" id="retryBtn">Спробувати ще</button>
+      <button class="retry retry-ghost" type="button" id="manualBtn">Вставити JSON вручну</button>
+    </div>
+    <div class="manual-box hidden" id="manualBox">
+      <textarea id="manualInput" spellcheck="false" rows="6" placeholder='Вставте JSON розкладу: {"lessons": [...]}'></textarea>
+      <button class="retry" type="button" id="manualSave">Зберегти ці дані</button>
+    </div>`;
   box.classList.remove('hidden');
+
   $('retryBtn').addEventListener('click', () => refresh({ manual: true }));
+  $('manualBtn').addEventListener('click', () => {
+    $('manualBox').classList.toggle('hidden');
+    if (!$('manualBox').classList.contains('hidden')) $('manualInput').focus();
+  });
+  $('manualSave').addEventListener('click', () => {
+    try {
+      const { raw, list } = parseManual($('manualInput').value);
+      applyWeek(list, { source: 'вручну' });
+
+      const byWeek = new Map();
+      for (const l of raw) {
+        const d = parseDate(rawDate(l));
+        if (!d) continue;
+        const wk = monday(d);
+        if (!byWeek.has(key(wk))) byWeek.set(key(wk), []);
+        byWeek.get(key(wk)).push(l);
+      }
+      for (const [wk, ls] of byWeek) cacheSaveWeek(new Date(`${wk}T00:00:00`), ls, 'вручну');
+
+      hideError();
+      status('Дані вставлено вручну');
+    } catch (e) {
+      alert(`Не вдалося прочитати дані: ${e.message}`);
+    }
+  });
 }
 
 function hideError() {
@@ -968,11 +1197,12 @@ function hideError() {
 }
 
 function detail(l) {
-  return [l.type, l.teacher].filter(Boolean).join(' · ') || 'Заняття';
+  const parts = isTest(l) ? [l.teacher] : [typeText(l), l.teacher];
+  return parts.filter(Boolean).join(' · ') || 'Заняття';
 }
 
 function detailFull(l) {
-  return [l.type, l.teacher, l.room].filter(Boolean).join(' · ') || 'Заняття';
+  return [typeText(l), l.teacher, placeText(l)].filter(Boolean).join(' · ') || 'Заняття';
 }
 
 function setTodayChrome() {
@@ -1009,6 +1239,70 @@ function copyToClipboard(text, btn) {
     navigator.clipboard.writeText(text).then(mark).catch(fallback);
   } else {
     fallback();
+  }
+}
+
+/* ============================== Копіювання тижня ============================== */
+
+function buildWeekText() {
+  const start = state.weekStart;
+  const end = addDays(start, 6);
+  const week = state.lessons.filter((l) => l.date >= start && l.date <= end);
+  const lines = [
+    `Розклад К1F201ДОФ26 · ${start.getDate()} ${SHORT_MONTH[start.getMonth()]} — ${end.getDate()} ${SHORT_MONTH[end.getMonth()]} ${end.getFullYear()}`,
+  ];
+
+  for (let i = 0; i < 7; i++) {
+    const d = addDays(start, i);
+    const lessons = week
+      .filter((l) => key(l.date) === key(d))
+      .sort((a, b) => a.pair - b.pair || a.time.localeCompare(b.time, 'uk'));
+
+    lines.push('');
+    lines.push(`${DAY[d.getDay()]}, ${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`);
+
+    if (!lessons.length) {
+      lines[lines.length - 1] += ' — занять немає';
+      continue;
+    }
+
+    lessons.forEach((l) => {
+      const num = l.pair >= 1 && l.pair <= 8 ? `${l.pair}. ` : '';
+      const where = [typeText(l) || (l.zoomLink ? 'Zoom' : ''), l.room].filter(Boolean).join(' · ');
+      lines.push(`${num}${l.time} · ${l.name}${where ? ` — ${where}` : ''}`);
+    });
+  }
+
+  return lines.join('\n');
+}
+
+function copyWeek(btn) {
+  const label = btn.textContent;
+  const text = buildWeekText();
+  const done = () => {
+    btn.textContent = '✓ Скопійовано';
+    setTimeout(() => { btn.textContent = label; }, 1500);
+  };
+  const fail = () => {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch {}
+    ta.remove();
+    if (ok) done();
+    else alert('Не вдалося скопіювати тиждень.');
+  };
+
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(fail);
+  } else {
+    fail();
   }
 }
 
@@ -1068,15 +1362,15 @@ function renderWeek() {
         }
 
         const row = document.createElement('div');
-        row.className = 'lesson' + (isCurrent ? ' is-current' : '');
+        row.className = 'lesson' + (isCurrent ? ' is-current' : '') + (isTest(l) ? ' is-test' : '');
         row.innerHTML = `
           <div class="lesson-time">${esc(l.time)}<div class="lesson-number">${l.pair <= 8 ? l.pair + ' пара' : ''}</div></div>
           <div class="lesson-main">
-            <div class="lesson-name">${esc(l.name)}${isCurrent ? '<span class="now-tag">Зараз йде</span>' : ''}</div>
+            <div class="lesson-name">${esc(l.name)}${isTest(l) ? '<span class="test-tag">Залік</span>' : ''}${isCurrent ? '<span class="now-tag">Зараз йде</span>' : ''}</div>
             <div class="lesson-detail">${esc(detail(l))}</div>
           </div>
           <div class="lesson-actions">
-            ${l.room ? `<span class="room-badge">${esc(l.room)}</span>` : ''}
+            ${l.room ? `<span class="room-badge">${esc(l.room)}</span>` : (placeText(l) === 'Zoom' ? '<span class="room-badge">Zoom</span>' : '')}
             ${l.zoomLink ? `<a class="zoom-link" href="${esc(l.zoomLink)}" target="_blank" rel="noopener noreferrer">Відкрити ↗</a><button class="btn-icon copy-zoom" type="button" title="Скопіювати посилання">📋</button>` : ''}
           </div>`;
 
@@ -1151,6 +1445,15 @@ function updateLiveTimer() {
 async function refresh({ manual = false } = {}) {
   const reqId = ++state.requestId;
   const btn = $('refreshBtn');
+  const start = state.weekStart;
+  const end = addDays(start, 6);
+
+  // 1. Сразу показываем сохранённую копию, если для этой недели ещё нет данных
+  const cached = cacheReadWeek(start);
+  if (cached && !state.lessons.some((l) => l.date >= start && l.date <= end)) {
+    const t = cached.savedAt.toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' });
+    applyWeek(cached.list, { source: `кеш ${t}` });
+  }
 
   if (manual) {
     btn.classList.add('is-busy');
@@ -1158,25 +1461,13 @@ async function refresh({ manual = false } = {}) {
   }
   status(manual ? 'Оновлюємо…' : 'Перевіряємо оновлення…', 'loading');
 
-  const start = state.weekStart;
-  const end = addDays(start, 6);
-
   try {
-    const fresh = await fetchRange(start, end);
+    const { list, raw, source } = await fetchRange(start, end);
     if (reqId !== state.requestId) return;
 
-    // Прибираємо дані лише цього тижня, решту не чіпаємо
-    state.lessons = unique([
-      ...state.lessons.filter((l) => l.date < start || l.date > end),
-      ...fresh,
-    ]);
-
-    state.lastUpdated = new Date();
+    cacheSaveWeek(start, raw, source);
+    applyWeek(list, { source });
     hideError();
-    setTodayChrome();
-    renderWeek();
-    updateLiveTimer();
-    setUpdated();
     status('Дані актуальні');
 
     // Якщо відкритий пошук — тихо оновлюємо і його
@@ -1186,10 +1477,17 @@ async function refresh({ manual = false } = {}) {
     }
   } catch (err) {
     if (reqId !== state.requestId) return;
-    status('Немає зв’язку', 'error');
-    showError(`Не вдалося отримати розклад: ${err.message}`);
-    if (!state.lessons.length) {
-      $('days').innerHTML = '<div class="panel empty-day">Не вдалося завантажити розклад. Перевір з’єднання та спробуй ще раз.</div>';
+
+    const fallback = cacheReadWeek(start);
+    if (fallback) {
+      const t = fallback.savedAt.toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' });
+      applyWeek(fallback.list, { source: `кеш ${t}` });
+      status('Офлайн-копія', 'error');
+      showError(`Не вдалося оновити (${err.message}). Показано збережену копію від ${fallback.savedAt.toLocaleString('uk-UA')}.`);
+    } else {
+      status('Немає зв’язку', 'error');
+      showError(`Не вдалося отримати розклад: ${err.message}`);
+      $('days').innerHTML = '<div class="panel empty-day">Немає даних. Спробуйте оновити ще раз або вставте JSON вручну.</div>';
     }
   } finally {
     if (reqId === state.requestId && manual) {
@@ -1376,6 +1674,8 @@ function bindEvents() {
 
   $('pngBtn').addEventListener('click', exportPng);
 
+  $('copyWeekBtn')?.addEventListener('click', (e) => copyWeek(e.currentTarget));
+
   let debounce;
   $('searchInput').addEventListener('input', (e) => {
     clearTimeout(debounce);
@@ -1411,13 +1711,40 @@ function startAutoRefresh() {
   window.addEventListener('offline', () => status('Немає мережі', 'error'));
 }
 
+function urlDate() {
+  const p = new URLSearchParams(location.search);
+  const raw = p.get('day') || p.get('date') || p.get('week');
+  if (!raw) return null;
+  const m = String(raw).match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 function init() {
   applyTheme(savedTheme());
   setTodayChrome();
   bindEvents();
   startAutoRefresh();
 
-  refresh();
+  const target = urlDate();
+  const q = new URLSearchParams(location.search).get('q');
+  const afterLoad = () => {
+    if (q) {
+      $('searchInput').value = q;
+      runSearch(q);
+      $('searchInput').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (target) {
+      document.getElementById('day-' + key(target))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
+  if (target) {
+    state.weekStart = monday(target);
+    refresh().then(afterLoad);
+  } else {
+    refresh().then(afterLoad);
+  }
   setInterval(updateLiveTimer, 1000);
 
   window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
